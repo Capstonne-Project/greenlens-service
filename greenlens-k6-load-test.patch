@@ -1,0 +1,335 @@
+From 8c10a272a57ecda15dd80eb171ac1c230a6e816d Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=E1=BA=A7n=20Trung=20Hi=E1=BA=BFu?=
+ <156779662+HieuTrannn@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 04:25:02 +0000
+Subject: [PATCH] test(load): add k6 load test for citizen read endpoints
+ (BR-SYS-001)
+
+- tests/load/greenlens-load.js: ramping-VU scenario over 6 read endpoints,
+  p95 < 2s and error < 1% thresholds, markdown summary per endpoint
+- tests/load/seed-load-data.sql: clones a report into 100k LT-* rows with
+  terminal statuses so background jobs ignore them
+- tests/load/README.md: how to run locally; README links to it
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01X2obG8quFdVgVNekwhb3Gz
+---
+ README.md                     |   4 ++
+ tests/load/README.md          |  91 +++++++++++++++++++++++++++
+ tests/load/greenlens-load.js  | 114 ++++++++++++++++++++++++++++++++++
+ tests/load/results/.gitkeep   |   0
+ tests/load/seed-load-data.sql |  64 +++++++++++++++++++
+ 5 files changed, 273 insertions(+)
+ create mode 100644 tests/load/README.md
+ create mode 100644 tests/load/greenlens-load.js
+ create mode 100644 tests/load/results/.gitkeep
+ create mode 100644 tests/load/seed-load-data.sql
+
+diff --git a/README.md b/README.md
+index d9a3a69..78fcdcd 100644
+--- a/README.md
++++ b/README.md
+@@ -592,6 +592,10 @@ Pattern: `{Method}_{Scenario}_{ExpectedResult}_{BR_ID}`
+ 
+ > The goal is at least one test per business rule (`BR-*-NNN`).
+ 
++### Load Testing
++
++[`tests/load`](tests/load/README.md) holds a [k6](https://k6.io) script that checks the BR-SYS-001 target (p95 < 2 s) on the main citizen read endpoints, against a database seeded with 100,000 reports. Results are saved in [`tests/load/results`](tests/load/results).
++
+ ---
+ 
+ ## 🤖 AI Agent Configuration
+diff --git a/tests/load/README.md b/tests/load/README.md
+new file mode 100644
+index 0000000..42eb428
+--- /dev/null
++++ b/tests/load/README.md
+@@ -0,0 +1,91 @@
++# Load testing (k6)
++
++Measures API latency against the target in **BR-SYS-001**: p95 < 2 s at peak load.
++The test runs the read paths a citizen app uses most, against a database seeded with 100,000 reports
++(the topic's "100,000+ reports" requirement).
++
++| Name in results | Request | Share |
++|---|---|---|
++| `reports_list` | `GET /v1/reports?page=1..5&pageSize=20` | 30% |
++| `reports_search` | `GET /v1/reports?status=…&keyword=…` | 15% |
++| `report_detail` | `GET /v1/reports/{id}` | 15% |
++| `my_reports` | `GET /v1/reports/my` | 15% |
++| `categories` | `GET /v1/catalog/pollution-categories` (anonymous) | 15% |
++| `leaderboard` | `GET /v1/gamification/leaderboard` (anonymous) | 10% |
++
++Each virtual user waits 0.5–1.5 s between requests, like a person switching screens.
++Load ramps to `PEAK_VUS` (default 150), holds for `HOLD` (default 3 min), then ramps down.
++
++Not covered: report submission (needs photo upload to R2 and is capped at 5 per hour per user by BR-REP-010)
++and login (bcrypt is deliberately slow; BR-AUTH-011 locks accounts on repeated failures).
++
++## Run
++
++Prerequisites: Docker, .NET 9 SDK, [k6](https://grafana.com/docs/k6/latest/set-up/install-k6/)
++(`winget install k6 --source winget` or `brew install k6`), `psql`.
++
++**1. Start the database and the API once** (see *Getting Started* in the root README). The first start applies
++migrations and seeds the demo accounts, including `citizen@greenlens.dev`. Stop the API afterwards.
++
++**2. Seed 100,000 reports** (local database only):
++
++```bash
++psql "postgresql://postgres:postgres@localhost:5432/greenlens_dev" -f tests/load/seed-load-data.sql
++```
++
++Clones get codes `LT-…` and terminal statuses, so background jobs ignore them and send no notifications.
++
++**3. Start the API in Release mode with load-test settings.** The global rate limit (60 req/min per IP,
++300 req/min per user, BR-SYS-004) would otherwise reject a load test that runs from one machine as one user.
++
++```bash
++# bash
++ApiRateLimit__AnonymousPermitLimit=10000 ApiRateLimit__AuthenticatedPermitLimit=10000 \
++Serilog__MinimumLevel__Default=Warning \
++dotnet run -c Release --project src/Greenlens.Api
++```
++
++```powershell
++# PowerShell
++$env:ApiRateLimit__AnonymousPermitLimit="10000"; $env:ApiRateLimit__AuthenticatedPermitLimit="10000"
++$env:Serilog__MinimumLevel__Default="Warning"
++dotnet run -c Release --project src/Greenlens.Api
++```
++
++**4. Run k6** in a second terminal (`LT_PASSWORD` = the demo password in `docs/SEED_ACCOUNTS.md`):
++
++```bash
++LT_PASSWORD='<demo password>' SUMMARY_FILE=tests/load/results/$(date +%F)-local.md k6 run tests/load/greenlens-load.js
++```
++
++```powershell
++$env:LT_PASSWORD='<demo password>'; $env:SUMMARY_FILE="tests/load/results/$(Get-Date -Format yyyy-MM-dd)-local.md"
++k6 run tests/load/greenlens-load.js
++```
++
++k6 prints a summary table and writes it to `SUMMARY_FILE` (default `tests/load/results/latest.md`).
++Run it with `RAMP=10s HOLD=20s PEAK_VUS=10` first as a quick smoke check.
++
++| Variable | Default | Meaning |
++|---|---|---|
++| `BASE_URL` | `http://localhost:5162` | API address |
++| `LT_EMAIL` / `LT_PASSWORD` | `citizen@greenlens.dev` / — | Account used for authenticated requests |
++| `PEAK_VUS` | `150` | Virtual users at peak |
++| `RAMP` / `HOLD` | `1m` / `3m` | Length of each ramp stage / of the peak |
++
++Keep `PEAK_VUS` at or below about 150: at roughly one request per second per user, more than that exceeds the
++10,000 req/min ceiling of the rate limiter for a single user.
++
++**5. Record the result**: commit the file in `tests/load/results/` and note the machine (CPU, RAM, OS)
++at the top, since results depend on it. Then remove the test data:
++
++```bash
++psql "postgresql://postgres:postgres@localhost:5432/greenlens_dev" -c "DELETE FROM reports WHERE code LIKE 'LT-%';"
++```
++
++## Reading the result
++
++- **p95** is the number to report: 95% of requests were at least this fast.
++- API, PostgreSQL and k6 share one machine here, so this is a lower bound for a dedicated server, not a
++  production figure.
++- A failed threshold makes k6 exit with a non-zero code, so the script can also run in CI later.
+diff --git a/tests/load/greenlens-load.js b/tests/load/greenlens-load.js
+new file mode 100644
+index 0000000..1a9de28
+--- /dev/null
++++ b/tests/load/greenlens-load.js
+@@ -0,0 +1,114 @@
++// k6 load test for the GreenLens read paths a citizen app hits most.
++// Usage: see tests/load/README.md
++// BR-SYS-001: API p95 < 2s at peak load.
++import http from 'k6/http';
++import { check, fail, sleep } from 'k6';
++
++const BASE_URL = (__ENV.BASE_URL || 'http://localhost:5162').replace(/\/$/, '');
++const EMAIL = __ENV.LT_EMAIL || 'citizen@greenlens.dev';
++const PASSWORD = __ENV.LT_PASSWORD;
++const PEAK_VUS = Number(__ENV.PEAK_VUS || 150);
++const RAMP = __ENV.RAMP || '1m';
++const HOLD = __ENV.HOLD || '3m';
++
++const ENDPOINTS = ['reports_list', 'reports_search', 'report_detail', 'my_reports', 'categories', 'leaderboard'];
++
++const thresholds = {
++    http_req_failed: ['rate<0.01'],
++    http_req_duration: ['p(95)<2000'],
++    checks: ['rate>0.99'],
++};
++// A threshold per endpoint makes k6 report each endpoint's own percentiles.
++for (const name of ENDPOINTS) {
++    thresholds[`http_req_duration{name:${name}}`] = ['p(95)<2000'];
++    thresholds[`http_reqs{name:${name}}`] = ['count>=0']; // always passes; only makes k6 track per-endpoint counts
++}
++
++export const options = {
++    scenarios: {
++        citizen_browse: {
++            executor: 'ramping-vus',
++            startVUs: 0,
++            stages: [
++                { duration: RAMP, target: Math.ceil(PEAK_VUS / 3) },
++                { duration: RAMP, target: PEAK_VUS },
++                { duration: HOLD, target: PEAK_VUS },
++                { duration: RAMP, target: 0 },
++            ],
++            gracefulRampDown: '10s',
++        },
++    },
++    thresholds,
++    summaryTrendStats: ['avg', 'med', 'p(90)', 'p(95)', 'p(99)', 'max'],
++};
++
++export function setup() {
++    if (!PASSWORD) fail('Set LT_PASSWORD (password of the LT_EMAIL account).');
++
++    const res = http.post(`${BASE_URL}/v1/auth/login`, JSON.stringify({ email: EMAIL, password: PASSWORD }), {
++        headers: { 'Content-Type': 'application/json' },
++        tags: { name: 'setup_login' },
++    });
++    const token = res.status === 200 ? res.json('data.accessToken') : null;
++    if (!token) fail(`Login failed (${res.status}): ${res.body}`);
++
++    const auth = { headers: { Authorization: `Bearer ${token}` } };
++    const list = http.get(`${BASE_URL}/v1/reports?page=1&pageSize=50`, { ...auth, tags: { name: 'setup_list' } });
++    const ids = (list.json('data.items') || []).map((r) => r.id);
++    if (ids.length === 0) fail('No reports found. Run tests/load/seed-load-data.sql first.');
++
++    return { token, ids };
++}
++
++function get(path, name, token) {
++    const params = { tags: { name }, headers: { 'Accept-Encoding': 'br, gzip' } };
++    if (token) params.headers.Authorization = `Bearer ${token}`;
++    const res = http.get(`${BASE_URL}${path}`, params);
++    check(res, { [`${name} 200`]: (r) => r.status === 200 });
++    return res;
++}
++
++const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
++
++// Weighted mix of what the citizen app does when browsing.
++export default function (data) {
++    const roll = Math.random();
++    if (roll < 0.30) get(`/v1/reports?page=${1 + Math.floor(Math.random() * 5)}&pageSize=20`, 'reports_list', data.token);
++    else if (roll < 0.45) get(`/v1/reports?status=${pick(['Closed', 'Rejected'])}&keyword=${pick(['rac', 'khoi', 'nuoc'])}&page=1&pageSize=20`, 'reports_search', data.token);
++    else if (roll < 0.60) get(`/v1/reports/${pick(data.ids)}`, 'report_detail', data.token);
++    else if (roll < 0.75) get('/v1/reports/my?page=1&pageSize=20', 'my_reports', data.token);
++    else if (roll < 0.90) get('/v1/catalog/pollution-categories', 'categories');
++    else get('/v1/gamification/leaderboard', 'leaderboard');
++
++    sleep(0.5 + Math.random()); // think time between screens
++}
++
++function fmt(ms) {
++    return ms === undefined ? '-' : `${ms.toFixed(0)} ms`;
++}
++
++export function handleSummary(data) {
++    const m = data.metrics;
++    const row = (label, metric, reqs) => {
++        const v = metric ? metric.values : {};
++        return `| ${label} | ${reqs ? reqs.values.count : '-'} | ${fmt(v.med)} | ${fmt(v['p(95)'])} | ${fmt(v['p(99)'])} | ${fmt(v.max)} |`;
++    };
++    const lines = [
++        `# GreenLens load test result`,
++        ``,
++        `- Run at: ${new Date().toISOString()}`,
++        `- Target: \`${BASE_URL}\``,
++        `- Peak virtual users: ${PEAK_VUS} (hold ${HOLD})`,
++        `- Requests: ${m.http_reqs.values.count} (${m.http_reqs.values.rate.toFixed(1)} req/s)`,
++        `- Failed requests: ${(m.http_req_failed.values.rate * 100).toFixed(2)}%`,
++        `- Thresholds (p95 < 2s, errors < 1%): ${Object.values(data.metrics).every((x) => !x.thresholds || Object.values(x.thresholds).every((t) => t.ok)) ? 'PASSED' : 'FAILED'}`,
++        ``,
++        `| Endpoint | Requests | Median | p95 | p99 | Max |`,
++        `|---|---|---|---|---|---|`,
++        row('All', m.http_req_duration, m.http_reqs),
++        ...ENDPOINTS.map((n) => row(n, m[`http_req_duration{name:${n}}`], m[`http_reqs{name:${n}}`])),
++        ``,
++    ];
++    const md = lines.join('\n');
++    return { stdout: md + '\n', [__ENV.SUMMARY_FILE || 'tests/load/results/latest.md']: md };
++}
+diff --git a/tests/load/results/.gitkeep b/tests/load/results/.gitkeep
+new file mode 100644
+index 0000000..e69de29
+diff --git a/tests/load/seed-load-data.sql b/tests/load/seed-load-data.sql
+new file mode 100644
+index 0000000..1fe4360
+--- /dev/null
++++ b/tests/load/seed-load-data.sql
+@@ -0,0 +1,64 @@
++-- Load-test data for a LOCAL database only. Never run against staging or production.
++-- Clones one existing report N times so list/search queries run against realistic volume
++-- (topic NFR: 100,000+ reports).
++--
++-- Clones use terminal statuses (Closed / Rejected / Duplicate) and breached/overdue flags,
++-- so SLA, overdue and auto-close Hangfire jobs ignore them and send no notifications.
++-- Clones are owned by citizen@greenlens.dev when that account exists, so /v1/reports/my has volume too.
++--
++-- Run:     psql "$DB" -v n=100000 -f tests/load/seed-load-data.sql
++-- Cleanup: psql "$DB" -c "DELETE FROM reports WHERE code LIKE 'LT-%';"
++
++\set ON_ERROR_STOP on
++\if :{?n}
++\else
++  \set n 100000
++\endif
++
++SELECT set_config('lt.n', :'n', false);
++
++DO $$
++DECLARE
++    n        int  := current_setting('lt.n')::int;
++    citizen  uuid := (SELECT id FROM users WHERE email = 'citizen@greenlens.dev' LIMIT 1);
++    tmpl     uuid := (SELECT id FROM reports WHERE deleted_at IS NULL AND NOT is_hidden AND code NOT LIKE 'LT-%'
++                      ORDER BY created_at DESC LIMIT 1);
++    cols     text;
++    vals     text;
++BEGIN
++    IF EXISTS (SELECT 1 FROM reports WHERE code LIKE 'LT-%') THEN
++        RAISE EXCEPTION 'Load-test reports already exist. Run the cleanup command first.';
++    END IF;
++    IF tmpl IS NULL THEN
++        RAISE EXCEPTION 'No report to clone. Start the API once in Development so seeders create demo reports.';
++    END IF;
++
++    SELECT string_agg(quote_ident(column_name), ', ' ORDER BY ordinal_position),
++           string_agg(CASE column_name
++               WHEN 'id'                   THEN 'gen_random_uuid()'
++               WHEN 'code'                 THEN '''LT-'' || lpad(g::text, 7, ''0'')'
++               WHEN 'status'               THEN '(ARRAY[''Closed'',''Closed'',''Closed'',''Closed'',''Closed'',''Closed'',''Closed'',''Rejected'',''Rejected'',''Duplicate''])[1 + g % 10]'
++               WHEN 'created_at'           THEN 'now() - (g % 2160) * interval ''20 minutes'''
++               WHEN 'updated_at'           THEN 'now()'
++               WHEN 'closed_at'            THEN 'now()'
++               WHEN 'reporter_id'          THEN 'COALESCE($1, t.reporter_id)'
++               WHEN 'is_overdue'           THEN 'true'
++               WHEN 'sla_verify_breached'  THEN 'true'
++               WHEN 'sla_resolve_breached' THEN 'true'
++               WHEN 'has_pending_reopen_request' THEN 'false'
++               ELSE 't.' || quote_ident(column_name)
++           END, ', ' ORDER BY ordinal_position)
++      INTO cols, vals
++      FROM information_schema.columns
++     WHERE table_schema = current_schema() AND table_name = 'reports' AND is_generated = 'NEVER';
++
++    EXECUTE format(
++        'INSERT INTO reports (%s) SELECT %s FROM reports t CROSS JOIN generate_series(1, %s) g WHERE t.id = $2',
++        cols, vals, n)
++    USING citizen, tmpl;
++
++    RAISE NOTICE 'Inserted % load-test reports (code LT-*).', n;
++END $$;
++
++ANALYZE reports;
++SELECT count(*) AS total_reports FROM reports;
+-- 
+2.43.0
+

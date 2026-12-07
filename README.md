@@ -592,6 +592,10 @@ Pattern: `{Method}_{Scenario}_{ExpectedResult}_{BR_ID}`
 
 > The goal is at least one test per business rule (`BR-*-NNN`).
 
+### Load Testing
+
+[`tests/load`](tests/load/README.md) holds a [k6](https://k6.io) script that checks the BR-SYS-001 target (p95 < 2 s) on the main citizen read endpoints, against a database seeded with 100,000 reports. Results are saved in [`tests/load/results`](tests/load/results).
+
 ---
 
 ## 🤖 AI Agent Configuration
