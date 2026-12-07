@@ -4,7 +4,8 @@
 --
 -- Clones use terminal statuses (Closed / Rejected / Duplicate) and breached/overdue flags,
 -- so SLA, overdue and auto-close Hangfire jobs ignore them and send no notifications.
--- Clones are owned by citizen@greenlens.dev when that account exists, so /v1/reports/my has volume too.
+-- Clones are owned by citizen@greenlens.dev (or admin@greenlens.com.vn if the demo citizen was not seeded),
+-- so /v1/reports/my has volume too. On an empty database a template report LT-0000000 is created first.
 --
 -- Run:     psql "$DB" -v n=100000 -f tests/load/seed-load-data.sql
 -- Cleanup: psql "$DB" -c "DELETE FROM reports WHERE code LIKE 'LT-%';"
@@ -20,7 +21,9 @@ SELECT set_config('lt.n', :'n', false);
 DO $$
 DECLARE
     n        int  := current_setting('lt.n')::int;
-    citizen  uuid := (SELECT id FROM users WHERE email = 'citizen@greenlens.dev' LIMIT 1);
+    citizen  uuid := COALESCE(
+                        (SELECT id FROM users WHERE email = 'citizen@greenlens.dev' LIMIT 1),
+                        (SELECT id FROM users WHERE email = 'admin@greenlens.com.vn' LIMIT 1));
     tmpl     uuid := (SELECT id FROM reports WHERE deleted_at IS NULL AND NOT is_hidden AND code NOT LIKE 'LT-%'
                       ORDER BY created_at DESC LIMIT 1);
     cols     text;
@@ -29,8 +32,38 @@ BEGIN
     IF EXISTS (SELECT 1 FROM reports WHERE code LIKE 'LT-%') THEN
         RAISE EXCEPTION 'Load-test reports already exist. Run the cleanup command first.';
     END IF;
+
+    -- Empty database (demo seeders skipped): build one template report LT-0000000 to clone.
     IF tmpl IS NULL THEN
-        RAISE EXCEPTION 'No report to clone. Start the API once in Development so seeders create demo reports.';
+        tmpl := gen_random_uuid();
+        SELECT string_agg(quote_ident(column_name), ', ' ORDER BY ordinal_position),
+               string_agg(CASE
+                   WHEN column_name = 'id'             THEN quote_literal(tmpl) || '::uuid'
+                   WHEN column_name = 'code'           THEN '''LT-0000000'''
+                   WHEN column_name = 'status'         THEN '''Closed'''
+                   WHEN column_name = 'severity'       THEN '''Medium'''
+                   WHEN column_name = 'severity_set_by' THEN '''User'''
+                   WHEN column_name = 'category_id'    THEN '(SELECT id FROM pollution_categories ORDER BY 1 LIMIT 1)'
+                   WHEN column_name = 'reporter_id'    THEN COALESCE(quote_literal(citizen) || '::uuid', 'NULL')
+                   WHEN column_name = 'description'    THEN '''Load test: rac thai, khoi bui, nuoc thai ven kenh'''
+                   WHEN column_name = 'address'        THEN '''Phuong 1, TP. Ho Chi Minh'''
+                   WHEN column_name = 'latitude'       THEN '10.7769'
+                   WHEN column_name = 'longitude'      THEN '106.7009'
+                   WHEN data_type = 'boolean'          THEN 'false'
+                   WHEN data_type IN ('integer', 'bigint', 'smallint', 'numeric', 'double precision', 'real') THEN '0'
+                   WHEN data_type LIKE 'timestamp%'    THEN 'now()'
+                   ELSE 'NULL'
+               END, ', ' ORDER BY ordinal_position)
+          INTO cols, vals
+          FROM information_schema.columns
+         WHERE table_schema = current_schema() AND table_name = 'reports' AND is_generated = 'NEVER'
+           AND ((is_nullable = 'NO' AND column_default IS NULL)
+                OR column_name IN ('id', 'code', 'status', 'reporter_id', 'description', 'address'));
+
+        IF NOT EXISTS (SELECT 1 FROM pollution_categories) THEN
+            RAISE EXCEPTION 'No pollution categories. Start the API once so the seeders run.';
+        END IF;
+        EXECUTE format('INSERT INTO reports (%s) VALUES (%s)', cols, vals);
     END IF;
 
     SELECT string_agg(quote_ident(column_name), ', ' ORDER BY ordinal_position),

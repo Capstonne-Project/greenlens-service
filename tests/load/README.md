@@ -34,6 +34,9 @@ psql "postgresql://postgres:postgres@localhost:5432/greenlens_dev" -f tests/load
 ```
 
 Clones get codes `LT-…` and terminal statuses, so background jobs ignore them and send no notifications.
+On an empty database the script first creates one template report. If the demo citizen account was not
+seeded (the mobile demo seeder needs the ward 27145 office), clones go to `admin@greenlens.com.vn`; run k6 with
+`LT_EMAIL=admin@greenlens.com.vn` in that case.
 
 **3. Start the API in Release mode with load-test settings.** The global rate limit (60 req/min per IP,
 300 req/min per user, BR-SYS-004) would otherwise reject a load test that runs from one machine as one user.
